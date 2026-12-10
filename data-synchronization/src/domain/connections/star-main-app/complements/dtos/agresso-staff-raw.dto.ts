@@ -6,4 +6,5 @@ export class AgressoStaffRawDto {
   public center: string;
   public status: string;
   public position: string;
+  public orcidId?: string;
 }

@@ -13,5 +13,6 @@ export const allianceStaffMapper = (
     center: data.center,
     status: data.status,
     position: data.position,
+    orcidId: data?.orcidId,
   };
 };

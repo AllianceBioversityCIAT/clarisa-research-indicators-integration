@@ -44,4 +44,10 @@ export class AllianceUserStaff extends AuditableEntity {
     nullable: true,
   })
   position?: string;
+
+  @Column('text', {
+    name: 'orcidId',
+    nullable: true,
+  })
+  orcidId?: string;
 }
