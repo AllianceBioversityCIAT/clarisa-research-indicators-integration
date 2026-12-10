@@ -163,11 +163,6 @@ export class StarService extends BaseApi {
       ClarisaGeoScope,
     );
 
-    await this.base<ClarisaInitiative>(
-      ClarisaPathEnum.INITIATIVE,
-      ClarisaInitiative,
-    );
-
     this.logger.debug('Started cloning Agresso entities from STAR Prod');
     await this.agressoService.cloneAllAgressoEntities();
     await this.agressoStaffToolsService.cloneAllAgressoStaff();
