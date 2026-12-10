@@ -1,0 +1,188 @@
+# CLARISA sync service DEV (clarisa-research-indicators-integration, branch dev): CI on GitHub Actions, CD on Jenkins
+# (CD-only job clarisa-sync-service-dev-cd, devops PIPES/SYNC/clarisa-research-indicators-integration/dev/github-actions-cd/Jenkinsfile).
+# Same model as STAR DEV (star-dev-cicd.yml), which deploys to the same test server.
+#
+#   GitHub Actions (CI)  ->  clarisa-sync-service-dev-cd (Jenkins, CD orchestration)  ->  test server (SSH)
+#
+# Why (owner decision, 2026-12-10): the legacy all-in-one job clarisa-sync-service-dev (devops
+# PIPES/SYNC/clarisa-research-indicators-integration/dev/Jenkinsfile) builds and lints with Docker on the Jenkins agent.
+# The build and the lint move here; Jenkins only verifies the image and runs the legacy deploy over SSH. The legacy job
+# is not changed and stays available for manual recovery (workflow_dispatch of jenkins-trigger.yml from dev, or Jenkins).
+# `dry-run` of the hand-over is false: the first valid run deploys (owner decision).
+#
+# Trigger: push to dev only (clarisa-sync-service-dev-cd accepts only `push` runs of this workflow).
+# Jobs (legacy stages Startup, Linting and Build, same commands):
+#   CI script checks          bash -n and ShellCheck of .github/scripts
+#   publish image (lint, build)
+#                             `docker build --target development` of data-synchronization/Dockerfile (the legacy image),
+#                             `npm run lint` inside that image (as the legacy job, without the .env: eslint reads no
+#                             variable), then push to clarisa-sync-service-dev by immutable digest.
+#   deploy                    hand-over to Jenkins with the digest, the commit and this run.
+# The legacy Test stage is commented out (no unit specs exist): no test is added.
+#
+# Contract with clarisa-sync-service-dev-cd (keep in sync with the Jenkinsfile):
+#   workflow path .github/workflows/clarisa-sync-dev-cicd.yml, event push, branch dev;
+#   job names: 'CI script checks (bash -n, ShellCheck)', 'publish image (lint, build)';
+#   ARTIFACTS "sync=sha256:<64 hex>"; tag gha-<run id>-<attempt>; labels org.opencontainers.image.revision (this
+#   commit), org.opencontainers.image.source (repository URL), org.cgiar.cicd.run (<run id>-<attempt>),
+#   org.cgiar.cicd.unit (sync).
+#
+# Slack (legacy title CLARISA-SYNC-SERVICE, DEV; one message per event):
+#   started               GitHub Actions, at the start of the run
+#   failed                GitHub Actions, only when the run fails before Jenkins accepted the deploy request
+#   succeeded / failed    Jenkins, for the deploy
+#
+# GitHub Environment clarisa-sync-dev (deployment branches: dev only; admins cannot bypass):
+#   Variables: CICD_BOUND_REF, CICD_AWS_REGION, CICD_ECR_REPOSITORY. Secret: CICD_BUILD_ROLE_ARN (an identifier, kept as
+#   a secret only so GitHub masks it in these public logs).
+#   The build role clarisa-sync-dev-github-ci trusts only this repository, the environment clarisa-sync-dev and the ref
+#   refs/heads/dev; it can only push to clarisa-sync-service-dev. No secret is read: the runtime .env is still written
+#   by Jenkins on the server.
+#   Jenkins: repository secrets JENKINS_USERNAME and JENKINS_API_TOKEN (the same as jenkins-trigger.yml).
+#   Slack: organization secret SLACK_NOTIFICATIONS_WEBHOOK_URL (missing = notifications skipped with a warning).
+#
+# Credential handling: OIDC with `output-env-credentials: false`; only the push step receives credentials, through its
+# own `env:`. docker build and lint go through .github/scripts/without-oidc.sh.
+#
+# Action pinning: every `uses:` is a full commit SHA (same SHAs as the other migrated pipelines):
+#   actions/checkout                       v7.0.1  3d3c42e5aac5ba805825da76410c181273ba90b1
+#   aws-actions/configure-aws-credentials  v6.3.0  e1253824e5c10ff9df46874f81ed3ec929e19cfd
+name: clarisa-sync-dev-cicd
+
+on:
+  push:
+    branches: [dev]
+
+permissions: {}
+
+concurrency:
+  group: clarisa-sync-dev-cicd-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ---------------------------------------------------------------- start notification
+  notify-start:
+    name: notify start (Slack)
+    permissions: {}
+    uses: ./.github/workflows/slack-notify.reusable.yml
+    with:
+      status: started
+      title: CLARISA-SYNC-SERVICE
+      project: CLARISA-SYNC-SERVICE
+      environment-label: DEV
+    secrets:
+      SLACK_NOTIFICATIONS_WEBHOOK_URL: ${{ secrets.SLACK_NOTIFICATIONS_WEBHOOK_URL }}
+
+  # ---------------------------------------------------------------- mandatory checks
+  ci-script-checks:
+    name: CI script checks (bash -n, ShellCheck)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Syntax
+        run: |
+          for f in .github/scripts/*.sh; do bash -n "$f"; done
+      - name: ShellCheck (preinstalled on the runner)
+        run: shellcheck --severity=warning .github/scripts/*.sh
+
+  # ---------------------------------------------------------------- build + lint + publish
+  publish-image:
+    name: publish image (lint, build)
+    needs: ci-script-checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: clarisa-sync-dev
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      LOCAL_IMAGE: local/clarisa-sync:${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Enforce bound ref
+        env:
+          BOUND_REF: ${{ vars.CICD_BOUND_REF }}
+          CURRENT_REF: ${{ github.ref }}
+        run: |
+          if [ -z "${BOUND_REF:-}" ] || [ "$CURRENT_REF" != "$BOUND_REF" ]; then echo "::error::ref is not the bound ref (fail closed)"; exit 1; fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Legacy stage Startup: `docker build --target development` in data-synchronization (no secret needed to build).
+      - name: Build the image (legacy `--target development` in data-synchronization)
+        run: >-
+          bash .github/scripts/without-oidc.sh docker build
+          --file data-synchronization/Dockerfile
+          --target development
+          --label "org.opencontainers.image.revision=${{ github.sha }}"
+          --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}"
+          --label "org.cgiar.cicd.run=${{ github.run_id }}-${{ github.run_attempt }}"
+          --label org.cgiar.cicd.unit=sync
+          --tag "$LOCAL_IMAGE"
+          -- data-synchronization
+      # Legacy stage Linting: `npm run lint` inside the built image. The legacy job passed the runtime .env; eslint reads
+      # no variable, so no secret is given here. `--rm`: the fixes of `eslint --fix` stay in the throw-away container.
+      - name: Lint inside the image (legacy stage Linting)
+        run: bash .github/scripts/without-oidc.sh docker run --rm --network none "$LOCAL_IMAGE" npm run lint
+      - name: Assume the build role through OIDC (credentials not exported to the job)
+        id: aws
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.CICD_BUILD_ROLE_ARN }}
+          aws-region: ${{ vars.CICD_AWS_REGION }}
+          role-session-name: clarisa-sync-dev-ci-${{ github.run_id }}
+          mask-aws-account-id: true
+          output-env-credentials: false
+          output-credentials: true
+      - name: Push the image and capture its digest
+        id: push
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+          AWS_REGION: ${{ vars.CICD_AWS_REGION }}
+          REPOSITORY: ${{ vars.CICD_ECR_REPOSITORY }}
+          LOCAL: ${{ env.LOCAL_IMAGE }}
+          TAG: gha-${{ github.run_id }}-${{ github.run_attempt }}
+        run: bash .github/scripts/push-image.sh
+
+  # ---------------------------------------------------------------- CD hand-over to Jenkins
+  deploy:
+    name: deploy (Jenkins clarisa-sync-service-dev-cd)
+    needs: publish-image
+    if: needs.publish-image.result == 'success' && needs.publish-image.outputs.digest != ''
+    permissions: {}
+    uses: ./.github/workflows/jenkins-cd.reusable.yml
+    with:
+      jenkins-job: clarisa-sync-service-dev-cd
+      environment: clarisa-sync-dev
+      dry-run: false # real deploy from the first valid run (owner decision, 2026-12-10); true = validation only
+      artifacts: sync=${{ needs.publish-image.outputs.digest }}
+    secrets:
+      JENKINS_USERNAME: ${{ secrets.JENKINS_USERNAME }}
+      JENKINS_API_TOKEN: ${{ secrets.JENKINS_API_TOKEN }}
+
+  # ---------------------------------------------------------------- CI failure notification
+  notify-ci-failure:
+    name: notify CI failure (Slack)
+    needs: [ci-script-checks, publish-image, deploy]
+    if: ${{ always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    permissions: {}
+    uses: ./.github/workflows/slack-notify.reusable.yml
+    with:
+      status: failed
+      title: CLARISA-SYNC-SERVICE
+      project: CLARISA-SYNC-SERVICE
+      environment-label: DEV
+      detail: >-
+        ci-script-checks=${{ needs.ci-script-checks.result }},
+        publish-image=${{ needs.publish-image.result }},
+        jenkins-hand-over=${{ needs.deploy.result }}
+    secrets:
+      SLACK_NOTIFICATIONS_WEBHOOK_URL: ${{ secrets.SLACK_NOTIFICATIONS_WEBHOOK_URL }}

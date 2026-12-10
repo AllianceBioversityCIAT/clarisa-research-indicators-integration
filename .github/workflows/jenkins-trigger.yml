@@ -1,14 +1,15 @@
 name: Trigger Jenkins Job
 
+# Cutover (2026-12-10): pushes to dev now run clarisa-sync-dev-cicd.yml (GitHub Actions CI + Jenkins CD job
+# clarisa-sync-service-dev-cd), so dev is removed from push and pull_request. The legacy job clarisa-sync-service-dev
+# can still be started by hand (workflow_dispatch from dev). staging and main are unchanged.
 on:
   push:
     branches:
-      - dev
       - staging
       - main
   pull_request:
     branches:
-      - dev
       - staging
       - main
   workflow_dispatch:
